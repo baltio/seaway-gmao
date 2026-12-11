@@ -1819,6 +1819,21 @@ async function clearLocalCache(){
   try{ await idb.del('localCache'); }catch(e){}
   try{ prefStore.removeItem(LOCAL_CACHE_KEY); prefStore.removeItem('sw_local_dirty'); }catch(e){}
 }
+/* Démarrage sans copie locale (première ouverture, « Réinitialiser », cache illisible ou effacé
+   par le navigateur). Si l'appareil est encore relié aux données de l'équipe, on ne charge PAS
+   la démonstration : la première synchronisation l'aurait envoyée à la place des vraies données
+   (une simple saisie suffisait). On oublie l'état de synchronisation : les données de l'équipe
+   sont relues et réunies aux éventuelles saisies, sans rien supprimer. */
+async function bootLocalData(hadCache){
+  if(hadCache) return;
+  const linked = !!state.driveFile || !!(await idb.get('fileHandle').catch(()=>null)) || !!(await idb.get('dirHandle').catch(()=>null));
+  if(!linked){ seedDemoData(); return; }
+  markLocalDataLost();
+}
+function markLocalDataLost(){
+  DATA_KEYS.forEach(k=>{ state[k] = []; });
+  Object.assign(state, {syncBase:null, driveRev:null, dirty:false, lastSyncAt:null, fileLastModified:null, fileSavedAt:null, fileRevision:0, localDataLost:true});
+}
 function seedDemoData(){
   state.tasks = SEED_TASKS.map(t=>({...t, active:true, updatedAt:new Date().toISOString(), updatedBy:'Démo'}));
 }
@@ -2756,7 +2771,7 @@ function isOnline(){ return navigator.onLine !== false; }
 const RELAY_API = {fetch: (url, opts)=>fetch(url, opts)}; // remplaçable par les autotests
 /* version du relais attendue par cette application (RELAY_VERSION dans relais/Code.gs) ;
    un relais plus ancien fonctionne, mais sans les dernières fonctions (ex. revoir les liens) */
-const RELAY_EXPECTED = 13;
+const RELAY_EXPECTED = 14;
 
 function relayVersion(){ return isRelay() ? Number(state.driveFile.relay.version)||1 : null; }
 function relayOutdated(){ return isRelay() && relayVersion() < RELAY_EXPECTED; }
@@ -3390,7 +3405,7 @@ async function driveDoSync(auto){
       // remote : version à fusionner ; fileNow : contenu actuel du fichier sur Drive
       let remote = null, base = state.syncBase, fileNow = null;
       if(lost){ remote = lost.theirs; base = lost.base; fileNow = lost.fileNow; lost = null; }
-      else if(meta.headRevisionId !== state.driveRev){ remote = parseSnapshot(await driveDownload(f.id)); fileNow = syncDataOf(remote); }
+      else if(meta.headRevisionId !== state.driveRev || !state.syncBase){ remote = parseSnapshot(await driveDownload(f.id)); fileNow = syncDataOf(remote); } // sans référence : jamais d'écriture à l'aveugle
       if(state.driveReadOnly){
         // droit « Lecteur » : on reprend la version de Drive, rien n'est envoyé
         const had = state.dirty;
@@ -13297,6 +13312,18 @@ async function downloadLocalArchive(a){
 }
 /* restaurer : l'état actuel est d'abord archivé ; l'historique est conservé ;
    avec un emplacement partagé, la synchronisation envoie ensuite ce retour en arrière */
+/* Collections qui ne font que s'allonger (relevés) : à la fusion, la ligne modifiée le plus récemment
+   l'emporte. Une ligne restaurée doit donc être datée de maintenant si elle diffère de l'état actuel
+   (sinon la marque « supprimé » des autres appareils la masquerait de nouveau), et une ligne apparue
+   depuis l'archive est marquée supprimée (sinon les autres appareils la renverraient). */
+function restoredAppendOnlyRows(archived, current){
+  const now = new Date().toISOString();
+  const cur = new Map((current||[]).map(r=>[r.id, r]));
+  const out = (archived||[]).map(r=>{ const c = cur.get(r.id); return c && sameValue(c, r) ? r : {...r, updatedAt:now}; });
+  const ids = new Set(out.map(r=>r.id));
+  (current||[]).forEach(c=>{ if(!ids.has(c.id) && !c.supprime) out.push({...c, supprime:true, updatedAt:now}); });
+  return out;
+}
 async function restoreLocalArchive(a){
   const text = await idb.get('archive:'+a.key);
   if(!text){ toast('Archive introuvable dans ce navigateur'); return; }
@@ -13305,9 +13332,11 @@ async function restoreLocalArchive(a){
   confirmModal('Revenir à l’état des données de l’archive '+a.key+' ('+fmtDateTime(a.at)+') ? Tout ce qui a été saisi depuis sera retiré, sur tous les appareils après synchronisation. L’état actuel est d’abord archivé (« avant restauration »), et l’historique des actions est conservé.', async ()=>{
     const stamp = 'avant-restauration-'+new Date().toISOString().slice(0,16).replace(/[-:T]/g,'');
     await saveLocalArchive(stamp, JSON.stringify(snapshotData()), {label:'Avant restauration de '+a.key});
-    const history = state.history;
+    const history = state.history, readings = state.meterReadings;
     applySnapshot(obj);
     state.history = mergeCollection('history', [], history, obj.history||[], {conflicts:[]});
+    state.meterReadings = restoredAppendOnlyRows(obj.meterReadings||[], readings);
+    new Set(state.meterReadings.map(r=>r.vessel+'|'+(r.meter||'mp1'))).forEach(k=>{ const [v, m] = k.split('|'); recomputeMeter(v, m); });
     logHistory('backup', null, 'Archive '+a.key, 'restaurée', null, 'État des données remis à celui du '+fmtDateTime(a.at));
     state.dirty = true; state.changeSeq++;
     scheduleSave();
@@ -13577,7 +13606,7 @@ function exportSpecPdf(spec){ printSheet(buildExportSheet(spec)); }
    APP_BUILD est inscrit à la publication (tools/preparer-deploiement.ps1) :
    « aaaammjj-hhmm-empreinte ». Fichier ouvert en local : version non numérotée.
    La recherche de mise à jour lit version.json sur le site publié. */
-const APP_BUILD = '20261211-1610-1f4a1226d1e3';
+const APP_BUILD = '20261211-1855-b4b30e83ba80';
 function appBuildInfo(build){
   const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(?:-(\w+))?/.exec(build||'');
   return m ? {build, date:m[1]+'-'+m[2]+'-'+m[3], time:m[4]+':'+m[5], label:m[3]+'/'+m[2]+'/'+m[1]+' à '+m[4]+'h'+m[5]} : null;
@@ -13856,7 +13885,7 @@ function viewParametres(slot){
     el('button',{class:'btn btn-primary', onclick:exportFullBackup}, 'Exporter (JSON)')
   ));
   storageCard.appendChild(el('div',{class:'settings-row'},
-    el('div',{}, el('div',{class:'lbl'},'Réinitialiser les données de ce navigateur'), el('div',{class:'desc'},'Efface le cache local (le fichier connecté, lui, n’est pas modifié)')),
+    el('div',{}, el('div',{class:'lbl'},'Réinitialiser les données de ce navigateur'), el('div',{class:'desc'},'Efface le cache local ; s’il est relié à l’équipe, l’appareil recharge ensuite ses données (le fichier partagé n’est pas modifié)')),
     el('button',{class:'btn-danger-text', onclick:()=>{
       confirmModal('Cette action efface le cache local de ce navigateur (pas le fichier de données lui-même s’il est connecté). Pensez à exporter une sauvegarde avant de continuer. Confirmer ?', async ()=>{
         await clearLocalCache();
@@ -14134,8 +14163,8 @@ async function initApp(){
   await loadHostedConfig();
   if(!TEST_MODE){
     const hadCache = await loadLocalCache();
-    if(!hadCache) seedDemoData();
     driveRestoreConnection();
+    await bootLocalData(hadCache);
     if(state.driveFile && state.driveFile.relay) setTimeout(()=>driveSyncNow(true), 800); // relais : pas de connexion Google à renouveler
     else if(state.driveFile){ if(isOnline()) state.driveNeedsAuth = true; } // connexion Google à renouveler d'un clic
     else await restoreFileConnection();
@@ -16977,6 +17006,49 @@ autotest('Annuler', 'administrateur : une action d’il y a une semaine reste an
   expect.ok(state.history.slice(1600).every(x=>!x.undo), 'au-delà de 8 jours et de 1500 lignes : allégées');
   expect.ok(canUndoHistory(state.history[1599]), 'administrateur : annulation proposée');
 });
+autotest('Synchronisation', 'copie locale perdue (« Réinitialiser », cache effacé) : une saisie n’écrase pas les données de l’équipe', async ()=>{
+  const srv = useFakeRelay();
+  srv.edit('Admin', o=>{ o.jobs = [{id:'a', vessel:'men-du', titre:'Équipe'}]; });
+  const t = 'abcdef13'.padEnd(32, 'd'); srv.tokens[t] = {name:'Matelot', role:'equipage'};
+  Object.assign(state, {lastSyncAt:null, dirty:false, fileHandle:null, fileName:null, driveFile:null});
+  await relayJoin({url:srv.url, token:t}); await tick(20);
+  // redémarrage sans copie locale, connexion gardée
+  DATA_KEYS.forEach(k=>{ state[k] = []; }); Object.assign(state, {syncBase:null, lastSyncAt:null, dirty:false});
+  driveRestoreConnection();
+  await bootLocalData(false);
+  expect.ok(!state.tasks.some(x=>x.updatedBy==='Démo'), 'pas de données de démonstration');
+  recordMeterReading('viga','mp1', 100);
+  await driveSyncNow(false); await tick(30);
+  const after = JSON.parse(srv.content);
+  expect.ok(after.jobs.some(j=>j.id==='a'), 'données de l’équipe intactes');
+  expect.ok(!(after.tasks||[]).some(x=>x.updatedBy==='Démo'), 'aucune donnée de démonstration envoyée');
+  expect.ok(after.meterReadings.some(r=>r.heures===100), 'la saisie est bien arrivée');
+  expect.ok(state.jobs.some(j=>j.id==='a'), 'l’appareil a rechargé les données de l’équipe');
+});
+autotest('Synchronisation', 'appareil neuf sans connexion : données de démonstration', async ()=>{
+  Object.assign(state, {driveFile:null}); patch(idb, 'get', async ()=>null);
+  DATA_KEYS.forEach(k=>{ state[k] = []; });
+  await bootLocalData(false);
+  expect.ok(state.tasks.some(x=>x.updatedBy==='Démo'));
+});
+autotest('Archives', 'restaurer : les relevés restaurés l’emportent sur les marques « supprimé » des autres appareils', async ()=>{
+  const r1 = {id:'r1', vessel:'viga', meter:'mp1', type:'releve', heures:100, date:'2026-12-01', at:'2026-12-01T10:00:00.000Z'};
+  state.meterReadings = [r1];
+  const text = JSON.stringify(snapshotData());
+  let saved = {};
+  patch(idb, 'get', async k=>saved[k]); patch(idb, 'set', async (k, v)=>{ saved[k] = v; }); patch(idb, 'del', async k=>{ delete saved[k]; });
+  addDoc('users','users',{nom:'Admin', role:'admin'});
+  await saveLocalArchive('2026-12-01', text, {});
+  const deleted = {...r1, supprime:true, updatedAt:new Date(Date.now()-60000).toISOString()};
+  const newer = {id:'r2', vessel:'viga', meter:'mp1', type:'releve', heures:999, date:'2026-12-05', at:'2026-12-05T10:00:00.000Z', updatedAt:new Date(Date.now()-60000).toISOString()};
+  state.meterReadings = [deleted, newer];
+  await restoreLocalArchive((await localArchives())[0]); confirmTopModal(); await tick(30);
+  // un autre appareil a gardé la marque « supprimé » et le relevé apparu depuis
+  const merged = mergeCollection('meterReadings', [], state.meterReadings, [deleted, newer], {conflicts:[]});
+  expect.ok(merged.find(r=>r.id==='r1') && !merged.find(r=>r.id==='r1').supprime, 'relevé restauré visible après fusion');
+  expect.ok(merged.find(r=>r.id==='r2').supprime, 'relevé apparu depuis l’archive : retiré');
+  expect.equal(vesselMeter('viga','mp1'), 100, 'compteur recalculé');
+});
 autotest('Annuler', 'historique : filtre par personne, niveau d’accès affiché', async ()=>{
   logHistory('jobs', 'a', 'Job A', 'créé', 'men-du');
   state.history.unshift({id:'h2', entityType:'jobs', label:'Job B', action:'créé', vessel:'men-du', userId:'Marie', role:'capitaine', at:new Date().toISOString()});
@@ -18946,7 +19018,7 @@ autotest('Inventaire', 'photo d’illustration et pièces jointes ; article comm
 });
 autotest('Paramètres', 'version affichée avec sa date, recherche de mise à jour (version publiée plus récente)', async ()=>{
   expect.ok(appBuildInfo('20261024-1203-ff54f95a493b').label==='24/10/2026 à 12h03', 'date lue dans la version');
-  expect.equal(appBuildInfo('20261211-1610-1f4a1226d1e3'), null, 'fichier non publié');
+  expect.equal(appBuildInfo('20261211-1855-b4b30e83ba80'), null, 'fichier non publié');
   render(); state.route = '#/parametres'; renderContent();
   const card = $('#content-slot [data-fk=carte-version]');
   expect.ok(card && $('[data-fk=version-app]', card).textContent.length>0, 'carte Version et mises à jour');
