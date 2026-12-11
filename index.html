@@ -1595,6 +1595,7 @@ function snapshotData(){
 }
 function applySnapshot(obj){
   DATA_KEYS.forEach(k=>{ state[k] = Array.isArray(obj[k]) ? obj[k] : []; });
+  applySnapshot.epoch = (applySnapshot.epoch||0) + 1; // voir withUndo
 }
 /* erreur « métier » dont le message est destiné à l'utilisateur */
 class DataFileError extends Error{}
@@ -1664,7 +1665,7 @@ const MIGRATIONS = {
   // v8 : profils et niveaux d'accès (users), réglages partagés (settings : types
   // d'articles, adresse du service technique…). Les certificats marins (crewCerts),
   // dont les certificats médicaux, sont retirés : l'équipage n'est plus qu'une
-  // liste de marins. Les archives hebdomadaires gardent les anciennes données.
+  // liste de marins. Les archives automatiques gardent les anciennes données.
   7: obj=>{ delete obj.crewCerts; ['users','settings'].forEach(k=>{ if(!Array.isArray(obj[k])) obj[k] = []; }); return obj; },
   // v9 : heures de travail (workHours), même raison que v4
   8: obj=>{ if(!Array.isArray(obj.workHours)) obj.workHours = []; return obj; },
@@ -2890,6 +2891,7 @@ async function relayJoin(link){
   persistLocalCache();
   applyIdentity();
   render();
+  undoStack.length = 0;
   toast('Connecté aux données de l’équipe'+(info.user.name ? ' — bienvenue '+info.user.name : '')+(state.driveReadOnly ? ' (lecture seule)' : ''), 'success');
   if(state.dirty && !state.driveReadOnly) driveSyncNow(false);
   return true;
@@ -3360,6 +3362,7 @@ async function driveAttach(fileId){
   driveSaveConnection(); markSynced(remote.savedBy);
   persistLocalCache();
   render();
+  undoStack.length = 0;
   toast('Connecté à « '+meta.name+' » sur Google Drive'+(state.driveReadOnly ? ' (lecture seule : droit « Lecteur »)' : ''));
   if(state.dirty && !state.driveReadOnly) driveSyncNow(false);
 }
@@ -3800,9 +3803,13 @@ async function withUndo(label, fn){
   withUndo.depth = 1;
   const before = recordsFingerprint();
   const lastHist = state.history[0] ? state.history[0].id : null;
+  const epoch = applySnapshot.epoch;
   let result;
   try{ result = await fn(); }
   finally{ withUndo.depth = 0; }
+  // données chargées pendant l'action (rejoindre l'équipe, importer, synchroniser) : l'« annuler »
+  // effacerait tout ce qui vient d'être reçu, sur tous les appareils (incident du 11/12/2026)
+  if(applySnapshot.epoch!==epoch) return result;
   const changes = [];
   undoKeys().forEach(k=>{
     const b = before[k], now = new Map((state[k]||[]).map(r=>[r.id, r]));
@@ -3819,7 +3826,7 @@ async function withUndo(label, fn){
     undoStack.push(entry);
     if(undoStack.length > UNDO_MAX) undoStack.shift();
     const shown = toast._last && Date.now()-toast._last.at < 1500 ? toast._last : {msg:'Enregistré', kind:null};
-    toast(shown.msg, shown.kind, {label:'Annuler', fn:()=>undoAction(entry)});
+    toast(shown.msg, shown.kind, canUndoEntry(entry) ? {label:'Annuler', fn:()=>undoAction(entry)} : undefined);
   }
   return result;
 }
@@ -3833,14 +3840,17 @@ function recordHash(r){
 }
 /* annulation conservée dans la ligne d'historique : état d'avant de chaque fiche touchée, empreinte d'après.
    Les plus anciennes perdent cette donnée au-delà de UNDO_KEEP lignes, pour ne pas alourdir le fichier. */
-const UNDO_KEEP = 1500, UNDO_MAX_CHARS = 300000;
+const UNDO_KEEP = 1500, UNDO_KEEP_DAYS = 8, UNDO_MAX_CHARS = 300000;
 function persistUndo(h, changes, ids){
   const data = changes.map(c=>({key:c.key, id:c.id, before:c.before, afterHash:c.after==null ? null : recordHash(JSON.parse(c.after))}));
   if(JSON.stringify(data).length > UNDO_MAX_CHARS) return; // action massive (import…) : annulable dans la session seulement
   h.undo = data;
   if(ids && ids.length>1) h.undoIds = ids;
+  // au-delà de UNDO_KEEP lignes, on allège — jamais celles de moins de UNDO_KEEP_DAYS jours
+  // (l'administrateur peut toujours annuler une action de la semaine)
+  const keepFrom = new Date(Date.now() - UNDO_KEEP_DAYS*86400000).toISOString();
   let n = 0;
-  state.history.forEach(x=>{ if(x.undo && ++n > UNDO_KEEP) delete x.undo; });
+  state.history.forEach(x=>{ if(x.undo && ++n > UNDO_KEEP && (x.at||'') < keepFrom) delete x.undo; });
 }
 /* remet les fiches dans leur état d'avant ; les collections qui ne font que s'allonger (relevés de compteurs)
    gardent la fiche, marquée supprimée, pour que la suppression passe aux autres appareils */
@@ -3869,9 +3879,15 @@ function markHistoryUndone(ids){
   const at = new Date().toISOString();
   state.history.forEach(h=>{ if(ids.includes(h.id) && !h.annule) Object.assign(h, {annule:{at, by:state.me.name||null}, updatedAt:at}); });
 }
-/* annuler depuis l'historique : l'administrateur, toutes les actions ; chacun, les siennes ; sans limite de durée */
+/* l'annulation retirerait-elle une fiche (création annulée, relevé marqué supprimé) ? */
+function undoDeletes(changes){ return (changes||[]).some(c=>c.before==null); }
+/* annuler depuis l'historique : l'administrateur, toutes les actions ; chacun, les siennes ;
+   l'équipage ne supprime rien, donc pas d'annulation qui retirerait une fiche */
 function canUndoHistory(h){
-  return !!(h && h.undo && !h.annule && uiWritable() && (currentRole()==='admin' || (h.userId && h.userId===state.me.name)));
+  if(!(h && h.undo && !h.annule && uiWritable())) return false;
+  if(currentRole()==='admin') return true;
+  if(!(h.userId && h.userId===state.me.name)) return false;
+  return currentRole()!=='equipage' || !undoDeletes(h.undo);
 }
 function undoFromHistory(h){
   if(!canUndoHistory(h)) return;
@@ -3889,9 +3905,20 @@ function undoFromHistory(h){
   confirmModal((changedSince.length ? 'Depuis cette action, '+changedSince.length+' fiche(s) concernée(s) ont encore été modifiées. Annuler les remettra dans leur état d’avant l’action, en perdant ces modifications. ' : '')
     +'Annuler l’action « '+h.label+' — '+h.action+' » du '+fmtDateTime(h.at)+' ? L’annulation est inscrite dans l’historique.', apply);
 }
+/* annuler une action de la session : l'administrateur, toujours ; les autres, seulement si toutes
+   les lignes d'historique de l'action sont les leurs, et pas une action massive */
+const UNDO_MASS_LIMIT = 200;
+function canUndoEntry(entry){
+  if(!uiWritable()) return false;
+  if(currentRole()==='admin') return true;
+  if((entry.changes||[]).length > UNDO_MASS_LIMIT) return false;
+  if(currentRole()==='equipage' && undoDeletes(entry.changes)) return false;
+  return (entry.historyIds||[]).every(id=>{ const h = state.history.find(x=>x.id===id); return !h || (h.userId && h.userId===state.me.name); });
+}
 function undoAction(entry){
   const i = undoStack.indexOf(entry);
   if(i<0){ toast('Cette action a déjà été annulée'); return; }
+  if(!canUndoEntry(entry)){ toast('Annulation réservée à l’administrateur : cette action touche des saisies d’autres personnes ou un grand nombre de fiches.'); return; }
   const changedSince = entry.changes.filter(c=>{ const r = (state[c.key]||[]).find(x=>x.id===c.id); return (r ? JSON.stringify(r) : null)!==c.after; });
   const apply = ()=>{
     applyUndoChanges(entry.changes);
@@ -4678,7 +4705,7 @@ function viewDashboard(slot){
   }
   const lastBackup = prefStore.getItem('sw_last_backup_at');
   const snoozeUntil = prefStore.getItem('sw_backup_snooze_until');
-  // avec Google Drive ou un dossier, les archives hebdomadaires sont automatiques : pas de rappel d'export
+  // avec Google Drive ou un dossier, les archives (tous les 2 jours) sont automatiques : pas de rappel d'export
   const backupIsStale = !state.driveFile && !state.dirHandle && (!lastBackup || diffDays(localISO(new Date(lastBackup)), todayISO()) > 30);
   const isSnoozed = snoozeUntil && todayISO() < snoozeUntil;
   if(backupIsStale && !isSnoozed){
@@ -6029,7 +6056,7 @@ function attachmentsEditor(existing, opts){
         el('button',{class:'btn btn-ghost btn-sm', type:'button', 'aria-label':'Voir '+name,
           disabled: viewable ? null : '', title: viewable ? null : 'Ouvrez le dossier de données pour afficher ce fichier',
           onclick:()=>openAttachmentViewer(a)}, 'Voir'),
-        canInput() ? el('button',{class:'btn btn-ghost btn-sm', type:'button', 'aria-label':'Retirer '+name, onclick:()=>{
+        (canInput() && (!savedIds.has(a.id) || canDelete())) ? el('button',{class:'btn btn-ghost btn-sm', type:'button', 'aria-label':'Retirer '+name, onclick:()=>{
           const remove = ()=>{ const i = list.indexOf(a); if(i>=0) list.splice(i,1); renderItems(); };
           // une pièce déjà enregistrée : confirmation (le retrait prend effet à l'enregistrement de la fiche)
           if(savedIds.has(a.id)) confirmModal('Retirer « '+name+' » de cette fiche ? Le retrait sera effectif quand vous enregistrerez la fiche.', remove);
@@ -8241,7 +8268,7 @@ const ROLES = [
   {key:'admin', label:'Administrateur', desc:'Tout : données, suppressions, réglages partagés, profils et niveaux d’accès, archives.'},
   {key:'technique', label:'Service technique', desc:'Crée, modifie et supprime toutes les données ; règle les types d’articles et l’adresse de signalement ISM.'},
   {key:'capitaine', label:'Capitaine', desc:'Crée et modifie toutes les données ; ne supprime pas (sauf « Annuler » juste après sa propre saisie), ne touche ni aux réglages ni aux profils.'},
-  {key:'equipage', label:'Équipage', desc:'Consulte tout ; saisit à bord : jobs faits, relevés de compteurs, défauts, carburant, sorties de pièces.'},
+  {key:'equipage', label:'Équipage', desc:'Consulte tout ; saisit à bord : jobs faits, relevés de compteurs, défauts, carburant, sorties de pièces ; ne supprime rien.'},
 ];
 const PROFILE_KINDS = [{v:'navigant', l:'Navigant'}, {v:'armement', l:'Personnel de l’armement'}];
 function roleDef(k){ return ROLES.find(r=>r.key===k) || ROLES[ROLES.length-1]; }
@@ -13162,12 +13189,13 @@ function viewHistorique(slot){
   }
 }
 
-/* ===================== ARCHIVES HEBDOMADAIRES =====================
-   Une fois par semaine (semaine ISO), une archive complète de l'état des
-   données est créée automatiquement, sans action de l'utilisateur :
-   - Google Drive : fichier seaway-gmao-archive-AAAA-Sss.json dans le
-     sous-dossier « Archives » du dossier partagé (créé par le premier
-     appareil qui synchronise dans la semaine ; les autres le trouvent) ;
+/* ===================== ARCHIVES AUTOMATIQUES =====================
+   Tous les ARCHIVE_PERIOD_DAYS jours (période fixe, la même sur tous les appareils),
+   une archive complète de l'état des données est créée automatiquement, sans
+   action de l'utilisateur :
+   - Google Drive : fichier seaway-gmao-archive-AAAA-MM-JJ.json (premier jour de
+     la période) dans le sous-dossier « Archives » du dossier partagé (créé par le
+     premier appareil qui synchronise dans la période ; les autres le trouvent) ;
    - mode dossier : même fichier dans le sous-dossier « archives » ;
    - sur chaque appareil, en plus : les ARCHIVE_LOCAL_KEEP dernières archives
      dans le navigateur, téléchargeables et restaurables (Paramètres).
@@ -13175,6 +13203,13 @@ function viewHistorique(slot){
 const ARCHIVE_DIR = 'archives';
 const ARCHIVE_DRIVE_FOLDER = 'Archives';
 const ARCHIVE_LOCAL_KEEP = 8;
+const ARCHIVE_PERIOD_DAYS = 2;
+/* clé de la période d'archive : date de son premier jour (périodes comptées depuis le 1/1/1970) */
+function archivePeriodKey(iso){
+  const [y, m, d] = (iso||todayISO()).split('-').map(Number);
+  const day = Math.floor(Date.UTC(y, m-1, d)/86400000);
+  return new Date((day - day % ARCHIVE_PERIOD_DAYS)*86400000).toISOString().slice(0,10);
+}
 function archiveWeekKey(iso){
   const d = new Date((iso||todayISO())+'T12:00:00');
   const day = (d.getDay()+6)%7;           // lundi = 0
@@ -13235,7 +13270,7 @@ async function writeSharedArchive(week, text){
 async function maybeWeeklyArchive(force){
   if(maybeWeeklyArchive.running) return;
   if(TEST_MODE && !force) return;
-  const week = archiveWeekKey();
+  const week = archivePeriodKey();
   if(!force && prefStore.getItem('sw_archive_week')===week) return;
   maybeWeeklyArchive.running = true;
   try{
@@ -13251,7 +13286,7 @@ async function maybeWeeklyArchive(force){
     prefStore.setItem('sw_archive_where', where);
     if(force) toast('Archive '+week+' créée ('+where+')', 'success');
   }catch(e){
-    console.warn('Archive hebdomadaire impossible', e);
+    console.warn('Archive automatique impossible', e);
     if(force) toast('Archive impossible : '+(e && e.message || e));
   }finally{ maybeWeeklyArchive.running = false; }
 }
@@ -13282,11 +13317,11 @@ async function restoreLocalArchive(a){
 }
 async function archivesCard(){
   const card = el('div',{class:'card settings-card', 'data-fk':'carte-archives'},
-    el('h3',{},'Archives hebdomadaires'),
-    el('div',{class:'section-sub', style:'margin-bottom:12px;'}, 'Chaque semaine, une archive complète des données est créée automatiquement : sur Google Drive (sous-dossier « '+ARCHIVE_DRIVE_FOLDER+' ») ou dans le dossier de données (« '+ARCHIVE_DIR+' »), et dans ce navigateur ('+ARCHIVE_LOCAL_KEEP+' dernières).'));
+    el('h3',{},'Archives automatiques'),
+    el('div',{class:'section-sub', style:'margin-bottom:12px;'}, 'Tous les '+ARCHIVE_PERIOD_DAYS+' jours, une archive complète des données est créée automatiquement : sur Google Drive (sous-dossier « '+ARCHIVE_DRIVE_FOLDER+' ») ou dans le dossier de données (« '+ARCHIVE_DIR+' »), et dans ce navigateur ('+ARCHIVE_LOCAL_KEEP+' dernières).'));
   const at = prefStore.getItem('sw_archive_at');
   card.appendChild(el('div',{class:'settings-row'},
-    el('div',{}, el('div',{class:'lbl'}, at ? 'Dernière archive : semaine '+(prefStore.getItem('sw_archive_week')||'—')+', le '+fmtDateTime(at) : 'Aucune archive encore créée sur cet appareil'),
+    el('div',{}, el('div',{class:'lbl'}, at ? 'Dernière archive : '+fmtDateTime(at) : 'Aucune archive encore créée sur cet appareil'),
       el('div',{class:'desc'}, at ? 'Rangée : '+(prefStore.getItem('sw_archive_where')||'ce navigateur') : 'La première sera créée automatiquement.')),
     el('button',{class:'btn btn-ghost', type:'button', 'data-fk':'archive-maintenant', onclick:async()=>{ await maybeWeeklyArchive(true); renderContent(); }}, 'Archiver maintenant')));
   if(state.driveFile && state.driveFile.archiveFolderId){
@@ -13542,7 +13577,7 @@ function exportSpecPdf(spec){ printSheet(buildExportSheet(spec)); }
    APP_BUILD est inscrit à la publication (tools/preparer-deploiement.ps1) :
    « aaaammjj-hhmm-empreinte ». Fichier ouvert en local : version non numérotée.
    La recherche de mise à jour lit version.json sur le site publié. */
-const APP_BUILD = '20261120-2003-953b77fa73f7';
+const APP_BUILD = '20261211-1610-1f4a1226d1e3';
 function appBuildInfo(build){
   const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(?:-(\w+))?/.exec(build||'');
   return m ? {build, date:m[1]+'-'+m[2]+'-'+m[3], time:m[4]+':'+m[5], label:m[3]+'/'+m[2]+'/'+m[1]+' à '+m[4]+'h'+m[5]} : null;
@@ -15947,12 +15982,19 @@ autotest('Archives', 'numéro de semaine ISO', ()=>{
   expect.equal(archiveWeekKey('2027-01-01'), '2026-S53', 'fin d’année : semaine de l’année précédente');
   expect.equal(archiveWeekKey('2024-12-30'), '2025-S01', 'début d’année ISO');
 });
-autotest('Archives', 'une archive par semaine : dans le dossier de données et dans le navigateur', async ()=>{
+autotest('Archives', 'période de 2 jours, la même sur tous les appareils', ()=>{
+  expect.equal(archivePeriodKey('2026-12-09'), '2026-12-09');
+  expect.equal(archivePeriodKey('2026-12-10'), '2026-12-09');
+  expect.equal(archivePeriodKey('2026-12-11'), '2026-12-11');
+  expect.equal(archivePeriodKey('2026-12-12'), '2026-12-11');
+  expect.equal(archivePeriodKey('2027-01-01'), '2026-12-31', 'à cheval sur deux années');
+});
+autotest('Archives', 'une archive tous les 2 jours : dans le dossier de données et dans le navigateur', async ()=>{
   const dir = folderWithData();
   await openFolder(dir);
   prefStore.removeItem('sw_archive_week');
   await maybeWeeklyArchive(true);
-  const week = archiveWeekKey();
+  const week = archivePeriodKey();
   const sub = dir.children.get(ARCHIVE_DIR);
   const f = sub && sub.children.get(archiveFileName(week));
   expect.ok(f, 'fichier dans « archives »');
@@ -16804,7 +16846,7 @@ autotest('Relais', 'synchronisation : écriture refusée si un collègue a écri
   expect.equal(srv.calls.filter(c=>c==='put').length, 2, 'première écriture refusée, deuxième acceptée');
   expect.equal(state.dirty, false);
 });
-autotest('Relais', 'photos par le relais (envoi, lecture hors du cache), archive hebdomadaire, vérification toutes les 2 minutes', async ()=>{
+autotest('Relais', 'photos par le relais (envoi, lecture hors du cache), archive automatique, vérification toutes les 2 minutes', async ()=>{
   const srv = useFakeRelay();
   await relayJoin({url:srv.url, token:srv.admin});
   addDoc('jobs','jobs',{vessel:'men-du', titre:'Avec photo', attachments:[{id:'ph1', name:'fuite.jpg', contentType:'image/jpeg', dataUrl:textDataUrl('PHOTO')}]}); clearTimeout(saveTimer);
@@ -16814,7 +16856,7 @@ autotest('Relais', 'photos par le relais (envoi, lecture hors du cache), archive
   patch(window, 'blobCacheGet', async ()=>null);
   expect.equal(await (await readAttachmentFile(null, a.path)).text(), 'PHOTO', 'relue par le relais');
   await maybeWeeklyArchive(true);
-  expect.ok(srv.archives[archiveFileName(archiveWeekKey())], 'archive dans le dossier « Archives »');
+  expect.ok(srv.archives[archiveFileName(archivePeriodKey())], 'archive dans le dossier « Archives »');
   const n = srv.calls.length;
   checkForExternalChanges.lastRelay = Date.now();
   await checkForExternalChanges();
@@ -16884,6 +16926,56 @@ autotest('Annuler', 'fiche modifiée depuis : confirmation avant d’écraser ; 
   expect.ok($('.modal') && $('.modal').textContent.includes('encore été modifiées'), 'avertissement');
   confirmTopModal(); await tick(20);
   expect.equal(state.jobs.length, 0);
+});
+autotest('Annuler', 'rejoindre l’équipe ne s’annule pas ; un marin n’annule pas les saisies des autres (incident du 11/12/2026)', async ()=>{
+  const srv = useFakeRelay();
+  srv.edit('Admin', o=>{ o.jobs = [{id:'j1', vessel:'men-du', titre:'Job de l’équipe'}];
+    o.history = [{id:'hx', entityType:'jobs', entityId:'j1', label:'Job de l’équipe', action:'créé', userId:'Admin', at:'2026-12-01T10:00:00.000Z'}]; });
+  const t = 'abcdef12'.padEnd(32, 'd'); srv.tokens[t] = {name:'Marin', role:'equipage'};
+  Object.assign(state, {lastSyncAt:null, dirty:false, fileHandle:null, fileName:null, driveFile:null});
+  undoStack.length = 0;
+  openJoinModal(); fillModal({lien:srv.link(t)}); confirmTopModal(); await tick(60);
+  expect.ok(state.jobs.some(j=>j.id==='j1'), 'données de l’équipe reçues');
+  expect.equal(undoStack.length, 0, 'rejoindre n’est pas une action annulable');
+  undoLast(); await tick(10); if($('.modal')) confirmTopModal(); await tick(20);
+  expect.ok(state.jobs.some(j=>j.id==='j1'), 'Ctrl+Z ne vide pas les données de l’équipe');
+  const other = {id:'u1', label:'x', at:new Date().toISOString(), historyIds:['hx'],
+    changes:[{key:'jobs', id:'j1', before:null, after:JSON.stringify(state.jobs.find(j=>j.id==='j1'))}]};
+  undoStack.push(other);
+  undoAction(other); await tick(10); if($('.modal')) confirmTopModal(); await tick(20);
+  expect.ok(state.jobs.some(j=>j.id==='j1'), 'marin : pas d’annulation des saisies d’un autre');
+  undoStack.length = 0;
+  state.route = '#/autotest';
+});
+autotest('Annuler', 'équipage : rien ne se supprime, ni par « Supprimer », ni par « Annuler », ni en retirant une pièce jointe enregistrée', async ()=>{
+  addDoc('users','users',{nom:'Admin', role:'admin'});
+  const mat = addDoc('users','users',{nom:'Matelot', role:'equipage'});
+  prefStore.setItem('sw_profile_id', mat); render();
+  expect.ok(!canDelete() && !canManageJobs() && !canEditPlanning() && !canConfigure() && !canManageProfiles(), 'aucun droit de suppression');
+  undoStack.length = 0;
+  openMeterModal('viga','mp1'); fillModal({heures:'1200'}); confirmTopModal(); await tick(20);
+  const h = state.history.find(x=>x.action==='relevé compteur');
+  expect.ok(h && h.undo && !canUndoHistory(h), 'historique : son relevé ne peut pas être retiré');
+  expect.ok(undoStack.length===1 && !canUndoEntry(undoStack[0]), 'session : pas d’annulation qui supprime');
+  undoLast(); await tick(10); if($('.modal')) confirmTopModal(); await tick(20);
+  expect.equal(vesselMeter('viga','mp1'), 1200, 'Ctrl+Z ne retire pas le relevé');
+  // modifier une saisie puis l'annuler reste possible : rien n'est supprimé
+  const fake = {id:'u2', changes:[{key:'jobs', id:'z', before:'{"id":"z"}', after:'{"id":"z","titre":"x"}'}], historyIds:[]};
+  expect.ok(canUndoEntry(fake), 'annuler une modification de sa saisie : permis');
+  undoStack.length = 0;
+  state.route = '#/autotest';
+});
+autotest('Annuler', 'administrateur : une action d’il y a une semaine reste annulable, même avec beaucoup d’historique', async ()=>{
+  const old = new Date(Date.now() - 7*86400000).toISOString(), older = new Date(Date.now() - 20*86400000).toISOString();
+  const mk = (i, at)=>({id:'hh'+i, entityType:'jobs', entityId:'j'+i, label:'J'+i, action:'modifiée', userId:'Marin', at, undo:[{key:'jobs', id:'j'+i, before:'{}', afterHash:null}]});
+  const adm = addDoc('users','users',{nom:'Admin', role:'admin'});
+  prefStore.setItem('sw_profile_id', adm); render();
+  state.history = [];
+  for(let i=0; i<1700; i++) state.history.push(mk(i, i<1600 ? old : older));
+  persistUndo(state.history[0], [{key:'jobs', id:'j0', before:'{}', after:'{"id":"j0"}'}], ['hh0']);
+  expect.ok(state.history.slice(0,1600).every(x=>x.undo), 'actions de la semaine : toutes encore annulables');
+  expect.ok(state.history.slice(1600).every(x=>!x.undo), 'au-delà de 8 jours et de 1500 lignes : allégées');
+  expect.ok(canUndoHistory(state.history[1599]), 'administrateur : annulation proposée');
 });
 autotest('Annuler', 'historique : filtre par personne, niveau d’accès affiché', async ()=>{
   logHistory('jobs', 'a', 'Job A', 'créé', 'men-du');
@@ -18715,7 +18807,7 @@ autotest('Inventaire', 'doublons existants proposés un par un, reliés en artic
   expect.ok(c && !c.vessel && c.quantite===0, 'copié vers le chantier');
 });
 autotest('Historique', 'annuler depuis l’historique, à tout moment : chacun ses actions, l’administrateur celles de tout le monde', async ()=>{
-  const adm = addDoc('users','users',{nom:'Admin', role:'admin'}), mat = addDoc('users','users',{nom:'Marin', role:'equipage'}), aut = addDoc('users','users',{nom:'Autre', role:'equipage'});
+  const adm = addDoc('users','users',{nom:'Admin', role:'admin'}), mat = addDoc('users','users',{nom:'Marin', role:'capitaine'}), aut = addDoc('users','users',{nom:'Autre', role:'capitaine'});
   prefStore.setItem('sw_profile_id', mat); render();
   openMeterModal('viga','mp1'); fillModal({heures:'1500'}); confirmTopModal(); await tick(20);
   openMeterModal('viga','mp1'); fillModal({heures:'15000'}); confirmTopModal(); await tick(20);
@@ -18724,7 +18816,7 @@ autotest('Historique', 'annuler depuis l’historique, à tout moment : chacun s
   const h = state.history.find(x=>x.action==='relevé compteur');
   expect.ok(h && h.undo && h.detail.includes('15'), 'annulation conservée dans l’historique');
   prefStore.setItem('sw_profile_id', aut); render();
-  expect.ok(!canUndoHistory(h), 'pas l’action d’un autre marin');
+  expect.ok(!canUndoHistory(h), 'pas l’action d’un autre');
   prefStore.setItem('sw_profile_id', mat); render();
   expect.ok(canUndoHistory(h), 'sa propre saisie');
   state.route = '#/historique'; renderContent();
@@ -18854,7 +18946,7 @@ autotest('Inventaire', 'photo d’illustration et pièces jointes ; article comm
 });
 autotest('Paramètres', 'version affichée avec sa date, recherche de mise à jour (version publiée plus récente)', async ()=>{
   expect.ok(appBuildInfo('20261024-1203-ff54f95a493b').label==='24/10/2026 à 12h03', 'date lue dans la version');
-  expect.equal(appBuildInfo('20261120-2003-953b77fa73f7'), null, 'fichier non publié');
+  expect.equal(appBuildInfo('20261211-1610-1f4a1226d1e3'), null, 'fichier non publié');
   render(); state.route = '#/parametres'; renderContent();
   const card = $('#content-slot [data-fk=carte-version]');
   expect.ok(card && $('[data-fk=version-app]', card).textContent.length>0, 'carte Version et mises à jour');
